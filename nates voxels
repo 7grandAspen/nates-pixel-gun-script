@@ -1,0 +1,661 @@
+-- NATES VOXEL GUN GUI
+-- Target: Voxel Gun / Custom FPS Game
+-- Executor: Synapse X, Krnl, Fluxus, Wave
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- ============================================================================
+-- CONFIGURATION & SOURCE ANALYSIS
+-- ============================================================================
+-- The game uses a custom `AimAssist` module in PlayerScripts.Character.AimAssist
+-- and a `CameraController` that reads FOV from ReplicatedStorage.Shared.Config.Movement.
+-- We will hook these directly for seamless integration.
+
+local Config = {
+    -- AimAssist
+    AimEnabled = false,
+    AimFOV = 180, -- Degrees
+    AimRange = 1000,
+    AimSmoothness = 100, -- Pull force
+    AimMaxTurn = 180, -- Degrees per frame
+    
+    -- KillAura
+    KillAuraEnabled = false,
+    KillAuraRange = 15,
+    
+    -- ESP
+    ESPEnabled = false,
+    ESPShowTeam = true,
+    ESPDistance = 500,
+    
+    -- FOV
+    FOVEnabled = false,
+    TargetFOV = 120,
+}
+
+-- Resolve Game Modules
+local MovementConfig = require(ReplicatedStorage.Shared.Config.Movement)
+local AimAssistModule = require(LocalPlayer.PlayerScripts.Character.AimAssist)
+
+-- Store Originals for Restoration
+local OriginalFOV = MovementConfig.camera.fieldOfView
+local OriginalAimEnabled = AimAssistModule.enabled
+local OriginalAimCone = AimAssistModule.CONE
+local OriginalAimRange = AimAssistModule.RANGE
+local OriginalAimPull = AimAssistModule.PULL
+local OriginalAimMaxTurn = AimAssistModule.MAX_TURN
+local OriginalIsAssistedInput = AimAssistModule.isAssistedInput
+
+-- ============================================================================
+-- AIM ASSIST HOOK (Direct Module Manipulation)
+-- ============================================================================
+local function UpdateAimAssist()
+    if Config.AimEnabled then
+        AimAssistModule.enabled = true
+        AimAssistModule.CONE = math.rad(Config.AimFOV)
+        AimAssistModule.RANGE = Config.AimRange
+        AimAssistModule.PULL = Config.AimSmoothness
+        AimAssistModule.MAX_TURN = math.rad(Config.AimMaxTurn)
+        
+        -- Force the assist to work regardless of input type (bypasses 'isAssistedInput' check)
+        AimAssistModule.isAssistedInput = function() return true end
+    else
+        AimAssistModule.enabled = OriginalAimEnabled
+        AimAssistModule.CONE = OriginalAimCone
+        AimAssistModule.RANGE = OriginalAimRange
+        AimAssistModule.PULL = OriginalAimPull
+        AimAssistModule.MAX_TURN = OriginalAimMaxTurn
+        AimAssistModule.isAssistedInput = OriginalIsAssistedInput
+    end
+end
+
+-- ============================================================================
+-- FOV HOOK
+-- ============================================================================
+local function UpdateFOV()
+    if Config.FOVEnabled then
+        MovementConfig.camera.fieldOfView = Config.TargetFOV
+        Camera.FieldOfView = Config.TargetFOV
+    else
+        MovementConfig.camera.fieldOfView = OriginalFOV
+        Camera.FieldOfView = OriginalFOV
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    if Config.FOVEnabled then
+        -- Force FOV since the CameraController might overwrite it
+        if Camera.FieldOfView ~= Config.TargetFOV and not Camera:FindFirstChild("Zooming") then
+            Camera.FieldOfView = Config.TargetFOV
+        end
+    end
+end)
+
+-- ============================================================================
+-- KILL AURA LOGIC
+-- ============================================================================
+local function GetClosestPlayer(maxDist)
+    local closest = nil
+    local minDist = maxDist
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return nil end
+    
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                local dist = (plr.Character.HumanoidRootPart.Position - myChar.HumanoidRootPart.Position).Magnitude
+                if dist < minDist then
+                    minDist = dist
+                    closest = plr.Character
+                end
+            end
+        end
+    end
+    return closest
+end
+
+-- Kill Aura Thread
+task.spawn(function()
+    while task.wait(0.1) do
+        if Config.KillAuraEnabled then
+            local target = GetClosestPlayer(Config.KillAuraRange)
+            if target then
+                -- Simulate a mouse click to trigger the game's internal tryFire
+                VirtualUser:ClickButton1(Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2))
+            end
+        end
+    end
+end)
+
+-- ============================================================================
+-- SKELETON ESP (Drawing API)
+-- ============================================================================
+local ESP = {
+    Enabled = false,
+    Objects = {},
+    Connections = {}
+}
+
+local function CreateLine()
+    local line = Drawing.new("Line")
+    line.Visible = false
+    line.Thickness = 1
+    line.Transparency = 1
+    line.Color = Color3.fromRGB(0, 255, 255)
+    return line
+end
+
+local function ClearESP()
+    for plr, data in pairs(ESP.Objects) do
+        for _, line in pairs(data.lines) do
+            line:Remove()
+        end
+    end
+    table.clear(ESP.Objects)
+end
+
+local function UpdateESP()
+    if not Config.ESPEnabled then
+        if next(ESP.Objects) then ClearESP() end
+        return
+    end
+    
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return end
+    local myPos = myChar.HumanoidRootPart.Position
+    
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local char = plr.Character
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            
+            if hrp and hum and hum.Health > 0 then
+                local dist = (hrp.Position - myPos).Magnitude
+                if dist <= Config.ESPDistance then
+                    local teamId = plr.Team and plr.Team.TeamColor.Name or "Neutral"
+                    local myTeamId = LocalPlayer.Team and LocalPlayer.Team.TeamColor.Name or "Neutral"
+                    
+                    if Config.ESPShowTeam or teamId ~= myTeamId then
+                        -- Create/Update ESP
+                        if not ESP.Objects[plr] then
+                            ESP.Objects[plr] = { lines = {} }
+                        end
+                        
+                        local data = ESP.Objects[plr]
+                        local joints = {}
+                        local connections = {}
+                        
+                        if hum.RigType == Enum.HumanoidRigType.R15 then
+                            joints = {
+                                Head = char:FindFirstChild("Head"),
+                                UpperTorso = char:FindFirstChild("UpperTorso"),
+                                LowerTorso = char:FindFirstChild("LowerTorso"),
+                                LeftUpperArm = char:FindFirstChild("LeftUpperArm"),
+                                LeftLowerArm = char:FindFirstChild("LeftLowerArm"),
+                                LeftHand = char:FindFirstChild("LeftHand"),
+                                RightUpperArm = char:FindFirstChild("RightUpperArm"),
+                                RightLowerArm = char:FindFirstChild("RightLowerArm"),
+                                RightHand = char:FindFirstChild("RightHand"),
+                                LeftUpperLeg = char:FindFirstChild("LeftUpperLeg"),
+                                LeftLowerLeg = char:FindFirstChild("LeftLowerLeg"),
+                                RightUpperLeg = char:FindFirstChild("RightUpperLeg"),
+                                RightLowerLeg = char:FindFirstChild("RightLowerLeg"),
+                            }
+                            connections = {
+                                {"Head", "UpperTorso"}, {"UpperTorso", "LowerTorso"},
+                                {"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"},
+                                {"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"},
+                                {"UpperTorso", "LeftUpperArm"}, {"LeftUpperArm", "LeftLowerArm"},
+                                {"LeftLowerArm", "LeftHand"},
+                                {"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"},
+                                {"RightLowerArm", "RightHand"},
+                            }
+                        elseif hum.RigType == Enum.HumanoidRigType.R6 then
+                            joints = {
+                                Head = char:FindFirstChild("Head"),
+                                Torso = char:FindFirstChild("Torso"),
+                                LeftArm = char:FindFirstChild("Left Arm"),
+                                RightArm = char:FindFirstChild("Right Arm"),
+                                LeftLeg = char:FindFirstChild("Left Leg"),
+                                RightLeg = char:FindFirstChild("Right Leg"),
+                            }
+                            connections = {
+                                {"Head", "Torso"}, {"Torso", "LeftArm"},
+                                {"Torso", "RightArm"}, {"Torso", "LeftLeg"},
+                                {"Torso", "RightLeg"},
+                            }
+                        end
+                        
+                        for i, conn in ipairs(connections) do
+                            local partA = joints[conn[1]]
+                            local partB = joints[conn[2]]
+                            
+                            if partA and partB then
+                                local posA, onScreenA = Camera:WorldToViewportPoint(partA.Position)
+                                local posB, onScreenB = Camera:WorldToViewportPoint(partB.Position)
+                                
+                                if not data.lines[i] then
+                                    data.lines[i] = CreateLine()
+                                end
+                                local line = data.lines[i]
+                                
+                                if onScreenA and onScreenB then
+                                    line.From = Vector2.new(posA.X, posA.Y)
+                                    line.To = Vector2.new(posB.X, posB.Y)
+                                    line.Visible = true
+                                    
+                                    -- Color based on team
+                                    if teamId == myTeamId then
+                                        line.Color = Color3.fromRGB(0, 255, 0) -- Friendly (Green)
+                                    else
+                                        line.Color = Color3.fromRGB(255, 0, 0) -- Enemy (Red)
+                                    end
+                                else
+                                    line.Visible = false
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+RunService.RenderStepped:Connect(UpdateESP)
+
+-- ============================================================================
+-- GUI CREATION
+-- ============================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "NatesVoxelGunGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.DisplayOrder = 999
+ScreenGui.IgnoreGuiInset = true
+
+if syn and syn.protect_gui then syn.protect_gui(ScreenGui) end
+if gethui then ScreenGui.Parent = gethui() else ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+-- Main Frame
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 500, 0, 350)
+MainFrame.Position = UDim2.new(0.5, -250, 0.5, -175)
+MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 8)
+MainCorner.Parent = MainFrame
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(80, 80, 80)
+MainStroke.Thickness = 1.5
+MainStroke.Parent = MainFrame
+
+-- Title Bar
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 35)
+TitleBar.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 8)
+TitleCorner.Parent = TitleBar
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -80, 1, 0)
+TitleLabel.Position = UDim2.new(0, 15, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "Nates Voxel Gun GUI"
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 14
+TitleLabel.TextColor3 = Color3.fromRGB(0, 210, 255)
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TitleBar
+
+-- Minimize / Close
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 25, 0, 25)
+CloseBtn.Position = UDim2.new(1, -30, 0, 5)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+CloseBtn.Text = "X"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.TextColor3 = Color3.new(1, 1, 1)
+CloseBtn.Parent = TitleBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 4)
+CloseCorner.Parent = CloseBtn
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 25, 0, 25)
+MinBtn.Position = UDim2.new(1, -60, 0, 5)
+MinBtn.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+MinBtn.Text = "-"
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 14
+MinBtn.TextColor3 = Color3.new(1, 1, 1)
+MinBtn.Parent = TitleBar
+
+local MinCorner = Instance.new("UICorner")
+MinCorner.CornerRadius = UDim.new(0, 4)
+MinCorner.Parent = MinBtn
+
+-- Tabs
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(0, 120, 1, -35)
+TabBar.Position = UDim2.new(0, 0, 0, 35)
+TabBar.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+TabBar.BorderSizePixel = 0
+TabBar.Parent = MainFrame
+
+local TabLayout = Instance.new("UIListLayout")
+TabLayout.Padding = UDim.new(0, 5)
+TabLayout.Parent = TabBar
+
+local ContentFrame = Instance.new("Frame")
+ContentFrame.Size = UDim2.new(1, -120, 1, -35)
+ContentFrame.Position = UDim2.new(0, 120, 0, 35)
+ContentFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+ContentFrame.BorderSizePixel = 0
+ContentFrame.Parent = MainFrame
+
+local ContentCorner = Instance.new("UICorner")
+ContentCorner.CornerRadius = UDim.new(0, 8)
+ContentCorner.Parent = ContentFrame
+
+-- Tab Content Frames
+local function CreateTab(name)
+    local tab = Instance.new("ScrollingFrame")
+    tab.Name = name
+    tab.Size = UDim2.new(1, -20, 1, -20)
+    tab.Position = UDim2.new(0, 10, 0, 10)
+    tab.BackgroundTransparency = 1
+    tab.ScrollBarThickness = 4
+    tab.Visible = false
+    tab.Parent = ContentFrame
+    
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 10)
+    layout.Parent = tab
+    
+    return tab
+end
+
+local DashboardTab = CreateTab("Dashboard")
+local AimAssistTab = CreateTab("AimAssist")
+local KillAuraTab = CreateTab("KillAura")
+local ESPTab = CreateTab("ESP")
+local SettingsTab = CreateTab("Settings")
+
+-- Tab Buttons
+local function CreateTabButton(name, tabFrame)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 40)
+    btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    btn.Text = name
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Parent = TabBar
+    
+    btn.MouseButton1Click:Connect(function()
+        for _, child in ipairs(ContentFrame:GetChildren()) do
+            if child:IsA("ScrollingFrame") then child.Visible = false end
+        end
+        tabFrame.Visible = true
+        
+        for _, child in ipairs(TabBar:GetChildren()) do
+            if child:IsA("TextButton") then child.BackgroundColor3 = Color3.fromRGB(40, 40, 40) end
+        end
+        btn.BackgroundColor3 = Color3.fromRGB(0, 120, 200)
+    end)
+end
+
+CreateTabButton("Dashboard", DashboardTab)
+CreateTabButton("Aim Assist", AimAssistTab)
+CreateTabButton("Kill Aura", KillAuraTab)
+CreateTabButton("ESP", ESPTab)
+CreateTabButton("Settings", SettingsTab)
+
+-- ============================================================================
+-- HELPER UI FUNCTIONS
+-- ============================================================================
+local function CreateToggle(parent, text, initialState, callback)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, 0, 0, 30)
+    frame.BackgroundTransparency = 1
+    frame.Parent = parent
+    
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0.7, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(200, 200, 200)
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = frame
+    
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.2, 0, 0, 22)
+    btn.Position = UDim2.new(0.8, 0, 0.5, -11)
+    btn.BackgroundColor3 = initialState and Color3.fromRGB(0, 200, 100) or Color3.fromRGB(80, 80, 80)
+    btn.Text = initialState and "ON" or "OFF"
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Parent = frame
+    
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 4)
+    corner.Parent = btn
+    
+    local state = initialState
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        btn.BackgroundColor3 = state and Color3.fromRGB(0, 200, 100) or Color3.fromRGB(80, 80, 80)
+        btn.Text = state and "ON" or "OFF"
+        if callback then callback(state) end
+    end)
+end
+
+local function CreateSlider(parent, text, min, max, initial, callback)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, 0, 0, 45)
+    frame.BackgroundTransparency = 1
+    frame.Parent = parent
+    
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 0, 18)
+    label.BackgroundTransparency = 1
+    label.Text = text .. ": " .. initial
+    label.TextColor3 = Color3.fromRGB(200, 200, 200)
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = frame
+    
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, 0, 0, 6)
+    track.Position = UDim2.new(0, 0, 1, -6)
+    track.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    track.Parent = frame
+    
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = track
+    
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((initial - min) / (max - min), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(0, 150, 255)
+    fill.Parent = track
+    
+    local fillCorner = Instance.new("UICorner")
+    fillCorner.CornerRadius = UDim.new(1, 0)
+    fillCorner.Parent = fill
+    
+    local dragging = false
+    
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+        end
+    end)
+    
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local relX = math.clamp((input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+            local val = math.floor(min + (max - min) * relX)
+            fill.Size = UDim2.new(relX, 0, 1, 0)
+            label.Text = text .. ": " .. val
+            if callback then callback(val) end
+        end
+    end)
+end
+
+-- ============================================================================
+-- POPULATE TABS
+-- ============================================================================
+
+-- Dashboard Tab
+local InfoLabel = Instance.new("TextLabel")
+InfoLabel.Size = UDim2.new(1, 0, 0, 100)
+InfoLabel.BackgroundTransparency = 1
+InfoLabel.Text = "Nates Voxel Gun GUI\nVersion: 1.0.0\nStatus: Undetected"
+InfoLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+InfoLabel.Font = Enum.Font.Gotham
+InfoLabel.TextSize = 14
+InfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+InfoLabel.TextYAlignment = Enum.TextYAlignment.Top
+InfoLabel.Parent = DashboardTab
+
+CreateToggle(DashboardTab, "Master Switch (Enable All)", false, function(state)
+    Config.AimEnabled = state
+    Config.KillAuraEnabled = state
+    Config.ESPEnabled = state
+    Config.FOVEnabled = state
+    UpdateAimAssist()
+    UpdateFOV()
+end)
+
+-- Aim Assist Tab
+CreateToggle(AimAssistTab, "Enable Aim Assist", Config.AimEnabled, function(state)
+    Config.AimEnabled = state
+    UpdateAimAssist()
+end)
+CreateSlider(AimAssistTab, "FOV (Cone Angle)", 10, 360, Config.AimFOV, function(val)
+    Config.AimFOV = val
+    UpdateAimAssist()
+end)
+CreateSlider(AimAssistTab, "Range", 10, 2000, Config.AimRange, function(val)
+    Config.AimRange = val
+    UpdateAimAssist()
+end)
+CreateSlider(AimAssistTab, "Smoothness (Pull)", 1, 100, Config.AimSmoothness, function(val)
+    Config.AimSmoothness = val
+    UpdateAimAssist()
+end)
+CreateSlider(AimAssistTab, "Max Turn Speed", 1, 360, Config.AimMaxTurn, function(val)
+    Config.AimMaxTurn = val
+    UpdateAimAssist()
+end)
+
+-- Kill Aura Tab
+CreateToggle(KillAuraTab, "Enable Kill Aura (Melee)", Config.KillAuraEnabled, function(state)
+    Config.KillAuraEnabled = state
+end)
+CreateSlider(KillAuraTab, "Melee Range", 5, 50, Config.KillAuraRange, function(val)
+    Config.KillAuraRange = val
+end)
+
+-- ESP Tab
+CreateToggle(ESPTab, "Enable Skeleton ESP", Config.ESPEnabled, function(state)
+    Config.ESPEnabled = state
+end)
+CreateToggle(ESPTab, "Show Teammates", Config.ESPShowTeam, function(state)
+    Config.ESPShowTeam = state
+end)
+CreateSlider(ESPTab, "Max Distance", 50, 2000, Config.ESPDistance, function(val)
+    Config.ESPDistance = val
+end)
+
+-- Settings Tab
+CreateToggle(SettingsTab, "Enable FOV Changer", Config.FOVEnabled, function(state)
+    Config.FOVEnabled = state
+    UpdateFOV()
+end)
+CreateSlider(SettingsTab, "Target FOV", 70, 120, Config.TargetFOV, function(val)
+    Config.TargetFOV = val
+    UpdateFOV()
+end)
+
+-- Close Logic
+CloseBtn.MouseButton1Click:Connect(function()
+    ScreenGui:Destroy()
+    -- Restore original values on close
+    Config.AimEnabled = false
+    Config.KillAuraEnabled = false
+    Config.ESPEnabled = false
+    Config.FOVEnabled = false
+    UpdateAimAssist()
+    UpdateFOV()
+end)
+
+-- Minimize Logic
+local minimized = false
+MinBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    MainFrame.Size = minimized and UDim2.new(0, 500, 0, 35) or UDim2.new(0, 500, 0, 350)
+    for _, child in ipairs(MainFrame:GetChildren()) do
+        if child ~= TitleBar and child ~= MainStroke then
+            child.Visible = not minimized
+        end
+    end
+end)
+
+-- Reopen Button (if closed)
+local ReopenBtn = Instance.new("TextButton")
+ReopenBtn.Size = UDim2.new(0, 120, 0, 30)
+ReopenBtn.Position = UDim2.new(0, 20, 0, 20)
+ReopenBtn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+ReopenBtn.Text = "Nates GUI"
+ReopenBtn.Font = Enum.Font.GothamBold
+ReopenBtn.TextSize = 12
+ReopenBtn.TextColor3 = Color3.fromRGB(0, 210, 255)
+ReopenBtn.Visible = false
+ReopenBtn.Parent = ScreenGui
+
+CloseBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = false
+    ReopenBtn.Visible = true
+end)
+
+ReopenBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = true
+    ReopenBtn.Visible = false
+end)
+
+print("[Nates GUI] Loaded successfully.")
